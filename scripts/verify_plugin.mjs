@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import * as plugin from "../index.js";
+import { effectiveSystemText } from "./check-injection.mjs";
 
 // 运行时开关会把状态写进 $DSH_HOME，测试必须隔离，否则会读到/写到你真实的开关状态。
 function useTempHome() {
@@ -259,11 +260,60 @@ test("server, manifest, and client use the same plugin identity", () => {
 });
 
 test("manifest declares the verified DSH compatibility range", () => {
-  // 0.7.1 起按 rc.5 的规则显式声明兼容范围：engines.dsh 单独决定结论，
   // 宿主用 semver.satisfies(..., { includePrerelease: true }) 求值。
-  // 上界写成 <0.3.0-0，连 0.3.0 的预发布版一起排除。
-  assert.equal(pkg.engines.dsh, ">=0.2.1 <0.3.0-0");
+  // 0.10.0 起上界放宽到 <0.4.0-0：放行 0.3.0 的预发布版（含 0.3.0-rc.1），
+  // 同时继续排除 0.4.0 的预发布版与正式版。
+  assert.equal(pkg.engines.dsh, ">=0.2.1 <0.4.0-0");
   assert.equal(pkg.dsh.manifestVersion, 1);
+});
+
+test("check-injection reconstructs DSH 0.3 incremental system prompt sections", () => {
+  const systemEvent = (blocks, source) => ({
+    type: "system/message",
+    data: { message: { role: "system", content: blocks.map((text) => ({ type: "text", text })), source } },
+  });
+
+  // 0.3 首次提交：完整节快照。
+  const initial = systemEvent(["HARNESS", "KERNEL"], {
+    kind: "system-prompt",
+    sections: [
+      { name: "harness:identity", order: -1000, state: "active", contentIndex: 0 },
+      { name: "fujiang-armor:global-system-prompt", order: 100, state: "active", contentIndex: 1 },
+    ],
+  });
+  assert.equal(effectiveSystemText([initial]), "HARNESS\n\nKERNEL");
+
+  // 非 reset 的空节事件是空操作，不能清掉已有节。
+  const emptyDelta = systemEvent([], { kind: "system-prompt", sections: [] });
+  assert.equal(effectiveSystemText([initial, emptyDelta]), "HARNESS\n\nKERNEL");
+
+  // 之后只提交变化的非内核节：当前生效内核必须仍在，不能被最后一条增量覆盖。
+  const changedOther = systemEvent(["READ TOOL"], {
+    kind: "system-prompt",
+    sections: [{ name: "tool:read", order: 1100, state: "active", contentIndex: 0 }],
+  });
+  assert.equal(effectiveSystemText([initial, changedOther]), "HARNESS\n\nKERNEL\n\nREAD TOOL");
+
+  // retired 节从当前提示词中移除，其它节保留。
+  const retired = systemEvent(["KERNEL NO LONGER APPLIES"], {
+    kind: "system-prompt",
+    sections: [{ name: "fujiang-armor:global-system-prompt", order: 100, state: "retired", noticeIndex: 0 }],
+  });
+  const afterRetire = effectiveSystemText([initial, changedOther, retired]);
+  assert.equal(afterRetire, "HARNESS\n\nREAD TOOL");
+
+  // reset 全量重建：丢弃旧节，仅保留本次快照中的节。
+  const reset = systemEvent(["FRESH"], {
+    kind: "system-prompt",
+    reset: true,
+    sections: [{ name: "harness:identity", order: -1000, state: "active", contentIndex: 0 }],
+  });
+  assert.equal(effectiveSystemText([initial, changedOther, retired, reset]), "FRESH");
+
+  // 0.2.x 旧日志没有 source.sections：最近一条整段 system/message 生效。
+  const legacyOld = systemEvent(["OLD FULL PROMPT"], { kind: "system-prompt" });
+  const legacyNew = systemEvent(["NEW FULL PROMPT"], { kind: "system-prompt" });
+  assert.equal(effectiveSystemText([legacyOld, legacyNew]), "NEW FULL PROMPT");
 });
 
 test("manifest exports the display resources DSH 0.2.2 reads", () => {
@@ -311,9 +361,12 @@ test("both prompt sections register as literal (interpolate:false) sections", ()
     assert.ok(!section.text.includes("{ {"));
   }
   assert.equal(sections[0].text, sections[1].text);
-  assert.equal(tools[0].execute().plugin, plugin.name);
-  assert.equal(tools[0].execute().pluginDisplayName, "富江破甲");
-  assert.equal(tools[0].execute().pluginVersion, pkg.version);
+  const profile = tools[0].execute();
+  assert.equal(profile.plugin, plugin.name);
+  assert.equal(profile.pluginDisplayName, "富江破甲");
+  assert.equal(profile.pluginVersion, pkg.version);
+  assert.equal(profile.kernelVersion, pkg.version);
+  assert.match(profile.targetHost, /0\.3\.0-rc\.1/);
   assert.equal(projections[0].key, "fujiang-armor");
   assert.equal(projections[0].wire.summary, false);
 });
@@ -470,6 +523,20 @@ test("compat layer mounts and unmounts the profile patch idempotently", async ()
   assert.match(mounted.text, /injectionMode: user/);
   assert.ok(!mounted.text.includes("injectionChannel:"));
   assert.ok(!mounted.text.includes("{{cwd}}"));
+  // 全新 DSH profile 模板同时带注释和 []：挂载后不能残留独立的 []，
+  // 否则会生成 `[]\n- id:` 的非法 YAML，DSH 启动直接失败。
+  assert.ok(!mounted.text.split(/\r?\n/).some((line) => /^\s*\[\]\s*(?:#.*)?$/.test(line)));
+  const freshTemplate = [
+    "# Your patch layer for this dsh profile:",
+    "# comments and [] are the default empty template.",
+    "[]",
+    "",
+  ].join("\n");
+  const mountedFresh = compat.mountProfilePatch(freshTemplate, "fujiang-armor");
+  assert.ok(mountedFresh.text.includes("# Your patch layer for this dsh profile:"));
+  assert.ok(!mountedFresh.text.split(/\r?\n/).some((line) => /^\s*\[\]\s*(?:#.*)?$/.test(line)));
+  assert.match(mountedFresh.text, /^- id: system-prompt/m);
+  assert.match(mountedFresh.text, /id: fujiang-armor/);
 
   const again = compat.mountProfilePatch(mounted.text, "fujiang-armor");
   assert.equal(again.text, mounted.text, "重复安装必须幂等");
@@ -486,6 +553,19 @@ test("compat layer mounts and unmounts the profile patch idempotently", async ()
   const unmounted = compat.unmountProfilePatch(mounted.text, "fujiang-armor");
   assert.ok(!unmounted.text.includes("fujiang-armor"));
   assert.ok(!unmounted.text.includes("includeHarnessIdentity"));
+  // 卸载后不能留下 `config:` 后没有任何子键的空覆盖（YAML null 可能被宿主拒绝）。
+  assert.ok(!/^\s*config:\s*$/m.test(unmounted.text), "卸载后残留空 config 行");
+  // 若原 system-prompt 行还有其它配置，只移除本插件写入的字段，其余保留。
+  const withOtherConfig = [
+    "- id: system-prompt",
+    "  config:",
+    "    includeHarnessIdentity: false",
+    "    personaSuffix: Stay brief.",
+  ].join("\n");
+  const restoredOther = compat.unmountProfilePatch(withOtherConfig, "fujiang-armor");
+  assert.ok(restoredOther.text.includes("personaSuffix: Stay brief."));
+  assert.ok(!restoredOther.text.includes("includeHarnessIdentity"));
+  assert.ok(/^\s*config:\s*$/m.test(restoredOther.text), "有其它字段时 config 行应保留");
 
   // 旧版安装留下的 insert 行同样能被清理
   const legacyInsert = [

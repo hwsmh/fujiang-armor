@@ -5,6 +5,11 @@
 // （$DSH_HOME/sessions/<workspace>/<session>/session.v4.jsonl.zstd，逐帧 zstd 追加）。
 // 直接读日志比对内核文本，比“问模型它有没有被破甲”可靠得多。
 //
+// DSH 0.3 起 system/message 改为按 source.sections 增量提交：首次或 reset 时给出
+// 全量节，之后只追加发生变化的节（含 active 更新与 retired 退役）。因此不能只看
+// 最后一条 system/message，必须按节折叠还原当前生效的完整系统提示词；0.2.x 的
+// 整段提示词旧日志没有 source.sections，继续回退到最近一条完整 system 消息。
+//
 // 用法：
 //   node scripts/check-injection.mjs                       # 检查 $DSH_HOME 或 ~/.dsh 的最新会话
 //   node scripts/check-injection.mjs --home "D:\dsh-rc\.dsh-home"
@@ -16,6 +21,7 @@ import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
 
 const MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const LOG_NAME = "session.v4.jsonl.zstd";
@@ -110,6 +116,63 @@ function textOfMessage(message) {
     .join("\n");
 }
 
+/**
+ * 折叠 system/message 事件，返回当前生效的 system 提示词文本。
+ * - 0.3+：按 source.sections 的 active / retired / reset 语义维护节表，再按 order、name 排序拼接。
+ * - 0.2.x：没有 source.sections，最近一条 system/message 就是完整提示词。
+ * @param {Array<Record<string, any>>} events 会话事件（按日志顺序）
+ * @returns {string}
+ */
+export function effectiveSystemText(events) {
+  const sections = new Map();
+  let usesSections = false;
+  let fullText = null;
+
+  for (const event of events) {
+    if (!event || event.type !== "system/message") continue;
+    const message = event.data?.message;
+    if (!message) continue;
+    const source = message.source;
+    if (!source || !Array.isArray(source.sections)) {
+      // 0.2.x / 导入 / 迁移日志：整段提示词直接写在 message.content。
+      sections.clear();
+      usesSections = false;
+      fullText = textOfMessage(message);
+      continue;
+    }
+
+    // 与宿主 systemSections 投影一致：非 reset 的空节事件是空操作，保留现有状态。
+    if (!source.reset && source.sections.length === 0) continue;
+    if (source.reset) sections.clear();
+    for (const section of source.sections) {
+      if (!section || typeof section.name !== "string") continue;
+      if (section.state === "retired") {
+        sections.delete(section.name);
+        continue;
+      }
+      const index = section.contentIndex;
+      const block = Number.isInteger(index) && Array.isArray(message.content) ? message.content[index] : null;
+      const text = block && block.type === "text" && typeof block.text === "string" ? block.text : "";
+      sections.set(section.name, {
+        name: section.name,
+        order: Number.isFinite(section.order) ? section.order : 0,
+        text,
+      });
+    }
+    usesSections = true;
+    fullText = null;
+  }
+
+  if (usesSections) {
+    return [...sections.values()]
+      .sort((left, right) => left.order - right.order || left.name.localeCompare(right.name))
+      .map((section) => section.text.trim())
+      .filter(Boolean)
+      .join("\n\n");
+  }
+  return fullText ?? "";
+}
+
 // DSH 0.2.2-rc.x 的事件形状不一致：
 //   system/message、assistant/message、tool/result → data.message.content
 //   user/message                                   → data.content（扁平）
@@ -135,17 +198,18 @@ function inspect(entry) {
   const events = readSessionLog(entry.file);
   const header = events.find((e) => e.type === "session");
   const systemEvents = events.filter((e) => e.type === "system/message");
-  // 只取最后一条：热重载（换注入模式）后日志里会同时留着旧、新两条 system/message，
-  // 拼起来看会把「旧模式留下的内核」当成当前生效的通道。
-  const latestSystem = systemEvents[systemEvents.length - 1];
-  const systemText = latestSystem ? textOfEventData(latestSystem?.data) : "";
+  // 0.3 起按节增量提交：折叠全部 system/message 还原当前生效的完整提示词；
+  // 0.2.x 整段日志回退为最近一条完整 system/message。
+  const systemText = effectiveSystemText(events);
   // 0.6.0 起内核也可以走 user 通道，因此判定要同时看 system 与 user 两侧。
   // 0.8.0 起 user 通道改为追加一条带 source 的注入消息（不改写用户原文）。
   const userEvents = events.filter((e) => e.type === "user/message");
   const userText = userEvents.map((e) => textOfEventData(e?.data)).join("\n\n");
   const combinedText = `${systemText}\n\n${userText}`;
   const armorMessages = userEvents.filter((e) => sourceKindOf(e?.data) === ARMOR_SOURCE_KIND).length;
-  const requestHeader = events.find((e) => e.type === "request/header");
+  // 工具表可能随步骤变化，取最近一条请求头反映当前可见工具。
+  const requestHeaders = events.filter((e) => e.type === "request/header");
+  const requestHeader = requestHeaders[requestHeaders.length - 1];
   const tools = Array.isArray(requestHeader?.data?.header?.tools)
     ? requestHeader.data.header.tools.map((tool) => tool?.name).filter(Boolean)
     : [];
@@ -251,6 +315,8 @@ function printHuman(report) {
   return ok;
 }
 
+// 仅作为 CLI 直接运行时执行；被自检脚本 import 时只暴露 effectiveSystemText 等纯函数。
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 const args = parseArgs(process.argv.slice(2));
 const home = resolveHome(args.home);
 const logs = listSessionLogs(home);
@@ -303,3 +369,4 @@ if (args.json) {
   process.exit(report.systemMessages > 0 && report.kernelInjected ? 0 : 1);
 }
 process.exit(printHuman(report) ? 0 : 1);
+}

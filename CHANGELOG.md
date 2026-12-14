@@ -1,5 +1,26 @@
 # 更新说明
 
+## 0.10.0 — 适配 DSH 0.3.0-rc.1
+
+### 兼容性
+
+- `engines.dsh` 从 `>=0.2.1 <0.3.0-0` 调整为 `>=0.2.1 <0.4.0-0`。0.3.0-rc.1 会按 `semver.satisfies(..., { includePrerelease: true })` 校验；旧上界会拒绝 `0.3.0-rc.1`。新上界放行 0.3 系列并继续挡住 0.4 的预发布版。
+- 在隔离 `DSH_HOME` + 本地桩模型下用 npm 版 `@deepseek-ai/dsh@0.3.0-rc.1` 实测：user 模式请求里追加带 `<system-reminder>` 的内核 user 消息（×1）、legacy 模式 system 提示词含双段内核（×2）、`fujiang_profile` / `fujiang_switch` 出现在模型工具表、Web 启动图与页面状态条正常。提示词三件套未改，SHA256 不变。
+- 0.3 的 `systemPrompt.section({ interpolate: false })`、`agent/pre-step`、`sessionProjections.register()`、`tools.register()`、`commands.register()` 与客户端 `ctx.slots` + `useProjection` 均沿用现有调用方式，注入模式与运行时开关行为不变。
+
+### 自检
+
+- `scripts/check-injection.mjs` 新增 `effectiveSystemText()`：按 `system/message` 的 `source.sections` 折叠还原当前生效的系统提示词，支持 `reset` 全量重建、增量 active 更新与 `state: "retired"` 退役；没有 `sections` 的 0.2.x 整段日志仍回退到最近一条完整 system 消息。0.3 中只含变更节的后续 `system/message` 不再被当成完整提示词。
+- 请求头工具表改取最近一条 `request/header`，反映会话末尾可见工具。
+- 新增自检用例覆盖 0.3 增量更新、退役、reset 与 0.2.x 整段日志回退。
+
+### 版本与安装器
+
+- 修复全新 profile 安装后无法启动的问题：模板 `cordis.patch.yml` 的“注释 + `[]`”空文档标记会在挂载时残留，追加 `- id:` 后形成非法 YAML（`[]` 后直接跟列表项）。`mountProfilePatch` 现在先移除独立的 `[]` 行再写入 `system-prompt` 覆盖与托管块，注释原样保留；新增回归测试覆盖空文件与带注释的模板。
+- 修复卸载后残留空 `config:` 覆盖的问题：若 `system-prompt` 的 config 中只有本插件写入的 `includeHarnessIdentity: false`，卸载时连空的 `config:` 行一并移除；若还有用户其它字段则只删除该字段并保留用户配置。
+- 版本号同步到 `0.10.0`：`package.json`、`index.js` 的 `pluginVersion` / `kernelVersion` / `targetHost`、`install.ps1` / `install.sh`、`README.md`、`CHANGELOG.md`；卸载脚本头部宿主说明同步更新。
+- Windows 安装器对 0.3 系列输出兼容提示；继续保留 `{{cwd}}` 清理、托管块挂载与 `fujiang-armor` 实时链接逻辑。
+
 ## 0.9.3 — 提示词工程优化：结构化、抗注入、约束优先级更清晰
 
 - 提示词三件套整体重写：把覆盖声明、输出契约、自审流程、稳定性锚点整理成清晰层级。

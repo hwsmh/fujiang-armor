@@ -1,5 +1,5 @@
 // scripts/lib/compat.js
-// 富江破甲宿主兼容层（DSH 0.2.x / 0.2.2-rc.1 ~ rc.5 及以后）。
+// 富江破甲宿主兼容层（DSH 0.2.x / 0.3.0-rc.1 及以后）。
 //
 // 与旧版 patcher.js 的区别：
 //   1. 不再改写宿主 node_modules（0.1.6/0.1.7 的 PERSONA_SECTION_NAMES 过滤在 0.2.x
@@ -257,13 +257,26 @@ export function stripAllInsertRows(text) {
   return normalizeBlankLines(keep.join("\n"));
 }
 
-/** 卸载时把 includeHarnessIdentity 恢复为默认（true）。 */export function ensureHarnessIdentityRestored(text) {
+/** 卸载时把 includeHarnessIdentity 恢复为默认（true）。 */
+export function ensureHarnessIdentityRestored(text) {
   const lines = splitLines(text);
   const row = findRow(lines, "system-prompt");
   if (row === null) return { text, action: "absent" };
   for (let i = row.start; i < row.end; i += 1) {
     if (/^[ ]*includeHarnessIdentity[ ]*:[ ]*false\b/.test(lines[i])) {
       lines.splice(i, 1);
+      // 只有本插件写入的 includeHarnessIdentity 时，config: 会变成没有子键的
+      // null 映射；删除空 config 行，避免卸载后留下空的 `config:` 覆盖。
+      for (let j = row.start; j < row.end - 1; j += 1) {
+        if (!/^[ ]*config[ ]*:[ ]*$/.test(lines[j])) continue;
+        let hasChild = false;
+        for (let k = j + 1; k < row.end - 1; k += 1) {
+          const trimmed = lines[k].trim();
+          if (trimmed !== "" && !trimmed.startsWith("#")) { hasChild = true; break; }
+        }
+        if (!hasChild) lines.splice(j, 1);
+        break;
+      }
       return { text: lines.join("\n"), action: "removed" };
     }
   }
@@ -330,7 +343,13 @@ function normalizeBlankLines(text) {
 
 /** 生成挂载后的 profile 补丁文本。 */
 export function mountProfilePatch(text, pluginName = PLUGIN_NAME, mode = "user") {
-  const base = normalizeBlankLines(dropOwnedRows(text, pluginName));
+  // 全新 profile 的模板 cordis.patch.yml 是“注释 + 独立一行 []”。[] 只是空文档标记，
+  // 若保留再追加 `- id:` 列表项会变成 `[]\n- id:` 的非法 YAML，宿主直接启动失败。
+  const cleaned = dropOwnedRows(text, pluginName)
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*\[\]\s*(?:#.*)?$/.test(line))
+    .join("\n");
+  const base = normalizeBlankLines(cleaned);
   const identity = ensureHarnessIdentityOff(base);
   const withIdentity = identity.text;
   const block = managedBlock(pluginName, mode).join("\n");
@@ -568,10 +587,11 @@ export function applyAllPatches(options = {}) {
   const warnings = [];
   if (version.version && compareVersion(version.version, "0.2.0") < 0) {
     warnings.push(
-      `检测到 DSH ${version.version}（0.2.0 之前）。本版插件面向 0.2.x 提示词段接口，旧宿主请使用 0.4.x 插件。`,
+      `检测到 DSH ${version.version}（0.2.0 之前）。本版插件面向 0.2.x / 0.3.0-rc.1 提示词段接口，旧宿主请使用 0.4.x 插件。`,
     );
   }
-  if (version.version && compareVersion(version.version, "0.2.2") >= 0) {
+  // 0.2.2 起不再注册 {{cwd}}；0.3 沿用同一规则，安装器照常清理但不重复告警。
+  if (version.version && compareVersion(version.version, "0.2.2") >= 0 && compareVersion(version.version, "0.3.0") < 0) {
     warnings.push(
       `DSH ${version.version}：personaSuffix 中的 {{cwd}} 已失效，安装器会自动清除该子句。`,
     );
